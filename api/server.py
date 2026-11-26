@@ -1,3 +1,5 @@
+from dictionairy import lookup
+
 import os
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -22,6 +24,8 @@ import io
 import glob
 import wave
 from piper import PiperVoice, SynthesisConfig
+
+import ctranslate2
 
 from transformers import MarianMTModel, MarianTokenizer
 from collections import OrderedDict
@@ -136,14 +140,16 @@ class VAD(): #Wrapper der funktionen für webrtcvad und silero vad vereinheitlic
         else:
             return self.webrtcvad.is_speech(frame, sample_rate)
 
+vad_model = VAD(use_silero_vad=True) if torch.cuda.is_available() else VAD(use_silero_vad=False)
+
 class LiveTranslationSession:
-    def __init__(self, source_lang: str, target_lang: str, use_silero_vad: bool = True):
+    def __init__(self, source_lang: str, target_lang: str):
         self.source_lang = source_lang
         self.target_lang = target_lang
         
         self.model = whisper_model
         
-        self.vad = VAD(use_silero_vad)
+        self.vad = vad_model
         
         self.STATE = "WAITING"
         self.last_speech_time = None
@@ -200,7 +206,7 @@ class LiveTranslationSession:
                     self.last_speech_time = None
                     return []
 
-                segments, _ = self.model.transcribe(
+                segments, info = self.model.transcribe(
                     audio_float,
                     language=self.source_lang,
                     beam_size=1,
@@ -487,7 +493,7 @@ async def websocket_translate(websocket: WebSocket):
                             
                             # Queue translation request through the worker
                             trans_request = TranslationRequest(
-                                text=final.capitalize(),
+                                text=final[0].upper() + final[1:],  # Capitalize first letter
                                 source_lang=source_lang,
                                 target_lang=target_lang,
                                 use_opus=use_opus
@@ -539,7 +545,7 @@ async def websocket_translate(websocket: WebSocket):
             "type": "error",
             "message": str(e)
         })
-        logger.error(f"Error: {str(e.with_traceback())}")
+        logger.exception("Error during WebSocket communication")
     
     # print(f"Test Data: {test_data}")
     # open("test_data.json", "w").write(json.dumps(test_data))
@@ -630,20 +636,35 @@ async def generate_transcript(
     return StreamingResponse(event_stream(), media_type="text/event-stream")
 
 
+ct_faster = [('en', 'fr'), ('en', 'ru'), ('en', 'uk'), ('en', 'es'), ('en', 'pt'), ('en', 'tr'), ('en', 'it'), ('en', 'sv'), ('en', 'pl'), ('en', 'nl'), ('de', 'en'), ('de', 'fr'), ('de', 'ru'), ('de', 'uk'), ('de', 'es'), ('de','pt'), ('de', 'tr'), ('de', 'it'), ('de', 'sv'), ('de', 'pl'), ('de', 'nl'), ('fr', 'en'), ('fr', 'de'), ('fr', 'ru'), ('fr', 'uk'), ('fr', 'es'), ('fr', 'pt'), ('fr', 'tr'), ('fr', 'it'), ('fr', 'sv'), ('fr', 'pl'), ('fr', 'nl'), ('ru', 'en'), ('ru', 'de'), ('ru', 'fr'), ('ru', 'uk'), ('ru', 'es'), ('ru', 'tr'), ('ru', 'nl'), ('uk', 'en'), ('uk', 'de'), ('uk', 'fr'), ('uk', 'ru'), ('uk', 'es'), ('es', 'fr'), ('es', 'pt'), ('es', 'tr'), ('es', 'it'), ('pt', 'fr'), ('pt', 'es'), ('pt', 'tr'), ('pt', 'it'), ('it', 'fr'), ('it', 'pt'), ('it', 'tr'), ('nl', 'de'), ('nl', 'ru'), ('nl', 'pt'), ('nl', 'tr'), ('nl', 'it'), ('nl', 'pl')]
+
 def translate(text: str, src: str, tgt: str, use_opus: bool):
     if text.isnumeric(): #opus hat Probleme mit reinen Zahlen, überspringe MT in diesem Fall
         return text
-    if use_opus:
-        opus_model = get_opus_model_name(src, tgt)
-        if opus_model != "":
-            return  translate_opus(opus_model, text, tgt)
-        else:
-            opus_model = get_opus_model_name(src, "en")
-            english_translation = translate_opus(opus_model, text, "en")
-            opus_model = get_opus_model_name("en", tgt)
-            return translate_opus(opus_model, english_translation, tgt)
+    dict_translation = lookup(text, src, tgt)
+    if dict_translation:
+        return dict_translation.split(",")[0]
     else:
-        return translate_argos(text, src, tgt)
+        if use_opus:
+            opus_model = get_opus_model_name(src, tgt)
+            if (src, tgt) in ct_faster:
+                if opus_model != "":
+                    return translate_opus_ct2(opus_model, text, tgt)
+                else:
+                    opus_model = get_opus_model_name(src, "en")
+                    english_translation = translate_opus_ct2(opus_model, text, "en")
+                    opus_model = get_opus_model_name("en", tgt)
+                    return translate_opus_ct2(opus_model, english_translation, tgt)
+            else:
+                if opus_model != "":
+                    return translate_opus(opus_model, text, tgt)
+                else:
+                    opus_model = get_opus_model_name(src, "en")
+                    english_translation = translate_opus(opus_model, text, "en")
+                    opus_model = get_opus_model_name("en", tgt)
+                    return translate_opus(opus_model, english_translation, tgt)
+        else:
+            return translate_argos(text, src, tgt)
 
 
 def translate_argos(text: str, source_lang: str, target_lang: str, append_punctuation: bool = False) -> str:
@@ -652,24 +673,36 @@ def translate_argos(text: str, source_lang: str, target_lang: str, append_punctu
     return result if not append_punctuation else result[:-1]
 
 
-@app.post("/translate")
-async def get_translation(
-    text: str = Form(...), 
-    source_lang: str = Form(...),
-    target_lang: str = Form(...),
-):
-    if len(text.strip()) < 2:
-        return {"translated": text}
-    return {"translated": translate(text, source_lang, target_lang, use_opus=True)}
-    # opus_model = get_opus_model_name(source_lang, target_lang)
-    # logger.debug(f"Opus Model: {opus_model}")
-    # if opus_model != "":
-    #     logger.debug("Translating with opus")
-    #     return {"translated": translate_opus(opus_model, text, target_lang)}
-    # else:
-    #     logger.debug("Translating with argos")
-    #     append_punctuation = True if text[-1] not in [".", "?", ",", "!"] else False
-    #     return {"translated": translate_argos(text, source_lang, target_lang, append_punctuation)}
+MAX_CT2_MODELS = 4
+_ct2_cache = OrderedDict()
+
+def get_ct2_model(ct2_path, hf_path):
+    if ct2_path in _ct2_cache:
+        _ct2_cache.move_to_end(ct2_path)
+        return _ct2_cache[ct2_path]
+
+    if len(_ct2_cache) >= MAX_CT2_MODELS:
+        _ct2_cache.popitem(last=False)   # Translator wird freigegeben
+        gc.collect()
+
+    translator = ctranslate2.Translator(
+        ct2_path, device=DEVICE,
+        compute_type="int8_float16" if USE_CUDA else "int8",
+    )
+    tokenizer = MarianTokenizer.from_pretrained(hf_path)
+    _ct2_cache[ct2_path] = (translator, tokenizer)
+    return _ct2_cache[ct2_path]
+
+def translate_opus_ct2(model_name, q, tgt):
+    if needs_prefix(model_name):
+        q = get_token(tgt) + q
+    translator, tokenizer = get_ct2_model(
+        model_name.replace("opus_mt_models", "ct2_models"), model_name
+    )
+    tokens = tokenizer.convert_ids_to_tokens(tokenizer.encode(q))
+    result = translator.translate_batch([tokens], beam_size=1, max_decoding_length=256)
+    out_tokens = result[0].hypotheses[0]
+    return tokenizer.decode(tokenizer.convert_tokens_to_ids(out_tokens), skip_special_tokens=True)
 
 
 MAX_MODELS = 5
@@ -744,7 +777,7 @@ def get_opus_model_name(src, tgt):
         ("de","pt"): "",
         ("de","tr"): "",
         ("de","it"): "opus_mt_models/Helsinki-NLP__opus-mt-de-it",
-        ("de","ja"): "",  #back track?
+        ("de","ja"): "",
         ("de","sv"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-de-gmq",
         ("de","pl"): "opus_mt_models/Helsinki-NLP__opus-mt-de-pl",
         ("de","ko"): "",
@@ -760,7 +793,7 @@ def get_opus_model_name(src, tgt):
         ("fr","pt"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-itc-itc",
         ("fr","tr"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-itc-tr",
         ("fr","it"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-itc-itc",
-        ("fr","ja"): "",  #back track?
+        ("fr","ja"): "",
         ("fr","sv"): "opus_mt_models/Helsinki-NLP__opus-mt-fr-sv", ################################################################
         ("fr","pl"): "opus_mt_models/Helsinki-NLP__opus-mt-fr-pl",
         ("fr","ko"): "",
@@ -776,7 +809,7 @@ def get_opus_model_name(src, tgt):
         ("ru","pt"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-zle-pt",
         ("ru","tr"): "",
         ("ru","it"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-zle-it",
-        ("ru","ja"): "",  #back track?
+        ("ru","ja"): "",
         ("ru","sv"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-zle-gmq",
         ("ru","pl"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-zle-zlw",
         ("ru","ko"): "",
@@ -792,7 +825,7 @@ def get_opus_model_name(src, tgt):
         ("uk","pt"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-zle-pt",
         ("uk","tr"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-base-uk-tr",
         ("uk","it"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-zle-it",
-        ("uk","ja"): "",  #back track?
+        ("uk","ja"): "", 
         ("uk","sv"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-zle-gmq",
         ("uk","pl"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-zle-zlw",
         ("uk","ko"): "",
@@ -808,7 +841,7 @@ def get_opus_model_name(src, tgt):
         ("es","pt"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-itc-itc",
         ("es","tr"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-itc-tr",
         ("es","it"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-itc-itc",
-        ("es","ja"): "", #back track?
+        ("es","ja"): "",
         ("es","sv"): "",
         ("es","pl"): "opus_mt_models/Helsinki-NLP__opus-mt-es-pl",
         ("es","ko"): "",
@@ -827,7 +860,7 @@ def get_opus_model_name(src, tgt):
         ("nl","pl"): "",
         ("nl","tr"): "",
         ("nl","zh"): "",
-        ("nl","ja"): "", #back track wie?
+        ("nl","ja"): "", 
         ("nl","ko"): "",
         ("nl","vi"): "",
 
@@ -843,7 +876,7 @@ def get_opus_model_name(src, tgt):
         ("pt","nl"): "",
         ("pt","tr"): "",
         ("pt","zh"): "",
-        ("pt","ja"): "", #back track wie?
+        ("pt","ja"): "",
         ("pt","ko"): "",
         ("pt","vi"): "",
 
@@ -859,7 +892,7 @@ def get_opus_model_name(src, tgt):
         ("tr","pl"): "",
         ("tr","nl"): "",
         ("tr","zh"): "",
-        ("tr","ja"): "", #back track wie?
+        ("tr","ja"): "",
         ("tr","ko"): "",
         ("tr","vi"): "",
 
@@ -873,7 +906,7 @@ def get_opus_model_name(src, tgt):
         ("it","sv"): "opus_mt_models/Helsinki-NLP__opus-mt-it-sv",
         ("it","tr"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-itc-tr",
         ("it","vi"): "opus_mt_models/Helsinki-NLP__opus-mt-it-vi",
-        ("it","ja"): "", #back track wie?
+        ("it","ja"): "",
         ("it","pl"): "",
         ("it","nl"): "",
         ("it","zh"): "",
@@ -902,7 +935,7 @@ def get_opus_model_name(src, tgt):
         ("pl","ru"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-zlw-zle",
         ("pl","uk"): "opus_mt_models/Helsinki-NLP__opus-mt-tc-big-zlw-zle",
         ("pl","sv"): "opus_mt_models/Helsinki-NLP__opus-mt-pl-sv",
-        ("pl","ja"): "", #back track wie?
+        ("pl","ja"): "",
         ("pl","it"): "",
         ("pl","pt"): "",
         ("pl","nl"): "",
@@ -944,6 +977,17 @@ def needs_prefix(model_name):
         return False
     
     return True
+
+@app.post("/translate")
+async def get_translation(
+    text: str = Form(...), 
+    source_lang: str = Form(...),
+    target_lang: str = Form(...),
+):
+    if len(text.strip()) < 2:
+        return {"translated": text}
+    return {"translated": translate(text, source_lang, target_lang, use_opus=True)}
+
 
 @app.get("/")
 async def root():
